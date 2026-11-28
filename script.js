@@ -19,7 +19,7 @@
 // @grant              GM_download
 // @match              https://x.com/*
 // @match              https://twitter.com/*
-// @version            2026.08.07.001
+// @version            2026.11.28.001
 // @downloadURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // @updateURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // ==/UserScript==
@@ -30,7 +30,8 @@
 const filename =
     "twitter_{user-name}(@{user-id})_{date-time}_{status-id}_{file-type}";
 const TMD = (function () {
-    let lang, host, history, show_sensitive, is_tweetdeck;
+    let lang, host, history, show_sensitive;
+    const cardSelector = 'article, li[role="listitem"], [data-testid="mediaGridItem"]';
     return {
         init: async function () {
             GM_registerMenuCommand(
@@ -43,7 +44,6 @@ const TMD = (function () {
             lang =
                 this.language[document.querySelector("html").lang] || this.language.en;
             host = location.hostname;
-            is_tweetdeck = host.indexOf("tweetdeck") >= 0;
             history = this.storage_obsolete();
             if (history.length) {
                 await this.storage(history);
@@ -55,11 +55,34 @@ const TMD = (function () {
                 "beforeend",
                 "<style>" + this.css + (show_sensitive ? this.css_ss : "") + "</style>"
             );
-            let observer = new MutationObserver((ms) =>
-                ms.forEach((m) => m.addedNodes.forEach((node) => this.detect(node)))
-            );
-            observer.observe(document.body, { childList: true, subtree: true });
+            const pending = new Set();
+            let frame;
+            const observer = new MutationObserver((records) => {
+                for (const record of records) {
+                    if (record.target.closest?.(".tmd-down, .tmd-download-all-container")) continue;
+                    const owner = record.target.closest?.(cardSelector);
+                    if (owner) pending.add(owner);
+                    record.addedNodes.forEach(node => pending.add(node));
+                }
+                if (!frame && pending.size) frame = requestAnimationFrame(() => {
+                    frame = 0;
+                    this.addMediaPageButton();
+                    const cards = new Set();
+                    for (const node of pending) {
+                        if (!node.isConnected || !node.closest) continue;
+                        const owner = node.closest(cardSelector);
+                        if (owner) cards.add(owner);
+                        if (node.matches(cardSelector) || !owner)
+                            node.querySelectorAll(cardSelector).forEach(card => cards.add(card));
+                    }
+                    pending.clear();
+                    cards.forEach(card => this.detect(card));
+                });
+            });
+            observer.observe(document.body, {childList: true, subtree: true, attributes: true,
+                attributeFilter: ["href", "data-engagement-action", "poster", "src", "role"]});
             this.addMediaPageButton();
+            document.querySelectorAll(cardSelector).forEach(card => this.detect(card));
         },
         exportHistory: async function () {
             try {
@@ -116,17 +139,22 @@ const TMD = (function () {
             return `[${user_name} (@${user.screen_name})](https://x.com/i/web/status/${tweet_id})\n>  ${full_text}\n`;
         },
         detect: function (node) {
-            this.addMediaPageButton();
-            let article =
-                (node.tagName == "ARTICLE" && node) ||
-                (node.tagName == "DIV" &&
-                    (node.querySelector("article") || node.closest("article")));
-            if (article) this.addButtonTo(article);
-            let listitems =
-                (node.tagName == "LI" &&
-                    node.getAttribute("role") == "listitem" && [node]) ||
-                (node.tagName == "DIV" && node.querySelectorAll('li[role="listitem"]'));
-            if (listitems) this.addButtonToMedia(listitems);
+            if (node.matches("article")) this.addButtonTo(node);
+            else if (/^\/[^/]+\/media\/?$/.test(location.pathname) && !node.closest("article") && !node.querySelector(cardSelector)) {
+                const link = node.querySelector('a[href*="/status/"]');
+                this.bindButton(node, this.statusId(link), "tmd-media");
+            }
+        },
+        statusId: function (link) {
+            if (!link || link.origin !== location.origin) return;
+            return link.pathname.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)(?:\/|$)/)?.[1];
+        },
+        articleId: function (article) {
+            const links = [...article.querySelectorAll('a[href*="/status/"]')]
+                .filter(link => link.closest("article") === article && this.statusId(link));
+            const permalink = links.find(link => link.querySelector("time")) ||
+                links.find(link => /\/status\/\d+\/?$/.test(link.pathname)) || links[0];
+            return this.statusId(permalink);
         },
         addMediaPageButton: function () {
             let match = location.pathname.match(/^\/([^/]+)\/media\/?$/);
@@ -139,38 +167,30 @@ const TMD = (function () {
                 if (existing.dataset.path === location.pathname) return;
                 existing.remove();
             }
-            let tab = document.querySelector(`a[href="/${match[1]}/media"][role="tab"]`);
-            let tabItem = tab?.parentElement;
-            if (!tabItem || !tabItem.parentNode) return;
-
-            // X wraps every tab link in a layout item. Clone and insert the whole
-            // item so the batch action cannot overlap the original media tab.
-            let item = tabItem.cloneNode(true);
-            let btn = item.querySelector('a[role="tab"]');
-            if (!btn) return;
-            item.classList.add("tmd-download-all-container");
+            const tab = [...document.querySelectorAll('a[href]')].find(link =>
+                link.pathname === location.pathname && link.closest('[role="tablist"], nav, [role="navigation"]') &&
+                (link.matches('[role="tab"]') || link.closest('[role="tablist"]')));
+            const item = document.createElement("div");
+            item.className = "tmd-download-all-container";
             item.dataset.path = location.pathname;
-            btn.removeAttribute("href");
-            btn.removeAttribute("aria-selected");
-            btn.classList.add("tmd-download-all");
-            btn.setAttribute("role", "button");
-            btn.setAttribute("tabindex", "0");
-            let span = Array.from(btn.querySelectorAll("span")).find(
-                (node) => !node.querySelector("span")
-            );
-            if (span) span.textContent = lang.download_all;
-            let indicator = btn.querySelector('[style*="background-color"]');
-            if (indicator) indicator.remove();
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "tmd-download-all";
+            const span = document.createElement("span");
+            span.textContent = lang.download_visible;
+            btn.append(span);
+            item.append(btn);
             let activate = (event) => {
                 event.preventDefault();
                 event.stopPropagation();
                 this.downloadAllMedia(btn);
             };
             btn.addEventListener("click", activate);
-            btn.addEventListener("keydown", (event) => {
-                if (event.key === "Enter" || event.key === " ") activate(event);
-            });
-            tabItem.parentNode.insertBefore(item, tabItem.nextSibling);
+            if (tab) (tab.closest('[role="tablist"]') || tab.parentElement).append(item);
+            else {
+                item.style.cssText = "position:fixed;bottom:4rem;right:1rem;z-index:1000";
+                document.body.append(item);
+            }
         },
         downloadAllMedia: async function (btn) {
             if (btn.classList.contains("loading")) return;
@@ -181,32 +201,30 @@ const TMD = (function () {
             );
             let originalLabel = label?.textContent;
             try {
-                let ids = new Set();
-                let stable = 0;
-                let previousSize = -1;
-                while (stable < 5) {
-                    document.querySelectorAll('article a[href*="/status/"]').forEach((a) => {
-                        let id = a.href.match(/\/status\/(\d+)/)?.[1];
-                        if (id) ids.add(id);
-                    });
-                    stable = ids.size === previousSize ? stable + 1 : 0;
-                    previousSize = ids.size;
-                    btn.title = `${lang.collecting}: ${ids.size}`;
-                    if (label) label.textContent = `${lang.collecting}: ${ids.size}`;
-                    window.scrollTo(0, document.body.scrollHeight);
-                    await this.sleep(1200);
+                // Media tabs use virtualized list items rather than tweet articles.
+                // Take one snapshot of the viewport so X cannot recycle cards while
+                // a batch is being collected.
+                let visibleIds = this.getVisibleMediaStatusIds();
+                let ids = visibleIds.filter((id) => history.indexOf(id) < 0);
+                btn.title = `${lang.collecting}: ${ids.length}`;
+                if (label) label.textContent = `${lang.collecting}: ${ids.length}`;
+                if (!ids.length) {
+                    alert(visibleIds.length ? lang.no_pending_media : lang.no_visible_media);
+                    return;
                 }
-                let results = await this.mapLimit([...ids], 2, async (id) => {
+                let results = await this.mapLimit(ids, 2, async (id) => {
                     try { return { id, tasks: await this.createDownloadTasks(id) }; }
                     catch (error) {
                         console.error("TMD batch parse failed", id, error);
-                        return { id, tasks: [] };
+                        return { id, tasks: [], error };
                     }
                 });
                 let groups = results.filter((result) => result.tasks.length);
+                let parseFailures = results.filter((result) => result.error);
                 let total = groups.reduce((count, result) => count + result.tasks.length, 0);
                 if (!total) {
-                    alert(lang.no_media);
+                    if (parseFailures.length) throw parseFailures[0].error;
+                    alert(results.some(result => result.tasks.length) ? lang.no_pending_media : lang.no_visible_media);
                     return;
                 }
                 if (!confirm(lang.download_all_confirm.replace("{count}", total))) return;
@@ -230,7 +248,12 @@ const TMD = (function () {
                     btn.title = `${completed + failed}/${total}`;
                     if (label) label.textContent = `${completed + failed}/${total}`;
                 }
-                if (failed) throw new Error(`${completed}/${total} succeeded, ${failed} failed`);
+                if (failed || parseFailures.length) {
+                    throw new Error(
+                        `${completed}/${total} media downloaded; ` +
+                        `${failed} file(s) and ${parseFailures.length} item(s) failed`
+                    );
+                }
                 alert(lang.download_all_done.replace("{count}", completed));
             } catch (error) {
                 console.error("TMD batch download failed", error);
@@ -240,6 +263,25 @@ const TMD = (function () {
                 btn.title = originalTitle;
                 if (label) label.textContent = originalLabel;
             }
+        },
+        getVisibleMediaStatusIds: function () {
+            let viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+            let viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+            let ids = new Set();
+            const root = document.querySelector('[data-testid="primaryColumn"], main, [role="main"]') || document;
+            root.querySelectorAll(cardSelector + ', a[href*="/photo/"], a[href*="/video/"]').forEach((item) => {
+                let rect = item.getBoundingClientRect();
+                let visible = rect.width > 0 && rect.height > 0 &&
+                    rect.bottom > 0 && rect.right > 0 &&
+                    rect.top < viewportHeight && rect.left < viewportWidth;
+                if (!visible) return;
+                let id;
+                if (item.matches("article")) id = this.articleId(item);
+                else if (!item.closest("article")) id = this.statusId(
+                    item.matches("a") ? item : item.querySelector('a[href*="/status/"]'));
+                if (id) ids.add(id);
+            });
+            return [...ids];
         },
         createDownloadTasks: async function (status_id, index) {
             let out = (await GM_getValue("filename", filename)).split("\n").join("");
@@ -305,116 +347,43 @@ const TMD = (function () {
         },
         sleep: function (ms) { return new Promise((resolve) => setTimeout(resolve, ms)); },
         addButtonTo: function (article) {
-            if (article.dataset.detected) return;
-            article.dataset.detected = "true";
-            let media_selector = [
-                'a[href*="/photo/1"]',
-                'div[role="progressbar"]',
-                'button[data-testid="playButton"]',
-                'a[href="/settings/content_you_see"]', //hidden content
-                "div.media-image-container", // for tweetdeck
-                "div.media-preview-container", // for tweetdeck
-                'div[aria-labelledby]>div:first-child>div[role="button"][tabindex="0"]', //for audio (experimental)
-            ];
-            let media = article.querySelector(media_selector.join(","));
-            if (media) {
-                let status_id = article
-                    .querySelector('a[href*="/status/"]')
-                    .href.split("/status/")
-                    .pop()
-                    .split("/")
-                    .shift();
-                let btn_group = article.querySelector(
-                    'div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions'
-                );
-                let btn_share = Array.from(
-                    btn_group.querySelectorAll(
-                        ":scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a"
-                    )
-                ).pop().parentNode;
-                let btn_down = btn_share.cloneNode(true);
-                btn_down.querySelector("button").removeAttribute("disabled");
-                if (is_tweetdeck) {
-                    btn_down.firstElementChild.innerHTML =
-                        '<svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' +
-                        this.svg +
-                        "</svg>";
-                    btn_down.firstElementChild.removeAttribute("rel");
-                    btn_down.classList.replace("pull-left", "pull-right");
-                } else {
-                    btn_down.querySelector("svg").innerHTML = this.svg;
-                }
-                let is_exist = history.indexOf(status_id) >= 0;
-                this.status(btn_down, "tmd-down");
-                this.status(
-                    btn_down,
-                    is_exist ? "completed" : "download",
-                    is_exist ? lang.completed : lang.download
-                );
-                btn_group.insertBefore(btn_down, btn_share.nextSibling);
-                btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
-                if (show_sensitive) {
-                    let btn_show = article.querySelector(
-                        'div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span'
-                    );
-                    if (btn_show) btn_show.click();
-                }
+            const own = selector => [...article.querySelectorAll(selector)].filter(
+                node => node.closest("article") === article);
+            const id = this.articleId(article);
+            const media = own('video, img[src*="pbs.twimg.com/media/"], a[href*="/photo/"], [data-testid="tweetPhoto"], [data-testid="playButton"], a[href="/settings/content_you_see"], .media-image-container, .media-preview-container');
+            const action = own('[data-engagement-action="reply"], [data-engagement-action="share"]')[0];
+            const group = action?.closest('[role="group"]') || action?.parentElement ||
+                own('[role="group"], ul.tweet-actions, ul.tweet-detail-actions').pop();
+            if (group) this.bindButton(group, media.length ? id : null, "tmd-post");
+            const photos = own('a[href*="/photo/"]');
+            for (const photo of photos) {
+                const index = photo.pathname.match(/\/photo\/(\d+)\/?$/)?.[1];
+                const owner = photo.parentElement.querySelectorAll('a[href*="/photo/"]').length === 1 ? photo.parentElement : photo;
+                this.bindButton(owner, photos.length > 1 && index ? this.statusId(photo) : null, "tmd-img", index);
             }
-            let imgs = article.querySelectorAll('a[href*="/photo/"]');
-            if (imgs.length > 1) {
-                let status_id = article
-                    .querySelector('a[href*="/status/"]')
-                    .href.split("/status/")
-                    .pop()
-                    .split("/")
-                    .shift();
-                let btn_group = article.querySelector('div[role="group"]:last-of-type');
-                let btn_share = Array.from(
-                    btn_group.querySelectorAll(":scope>div>div")
-                ).pop().parentNode;
-                imgs.forEach((img) => {
-                    let index = img.href.split("/status/").pop().split("/").pop();
-                    let is_exist = history.indexOf(status_id) >= 0;
-                    let btn_down = document.createElement("div");
-                    btn_down.innerHTML =
-                        '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' +
-                        this.svg +
-                        "</svg></div></div>";
-                    btn_down.classList.add("tmd-down", "tmd-img");
-                    this.status(btn_down, "download");
-                    img.parentNode.appendChild(btn_down);
-                    btn_down.onclick = (e) => {
-                        e.preventDefault();
-                        this.click(btn_down, status_id, is_exist, index);
-                    };
-                });
-            }
+            if (show_sensitive) own('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span')[0]?.click();
         },
-        addButtonToMedia: function (listitems) {
-            listitems.forEach((li) => {
-                if (li.dataset.detected) return;
-                li.dataset.detected = "true";
-                let status_id = li
-                    .querySelector('a[href*="/status/"]')
-                    .href.split("/status/")
-                    .pop()
-                    .split("/")
-                    .shift();
-                let is_exist = history.indexOf(status_id) >= 0;
-                let btn_down = document.createElement("div");
-                btn_down.innerHTML =
-                    '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' +
-                    this.svg +
-                    "</svg></div></div>";
-                btn_down.classList.add("tmd-down", "tmd-media");
-                this.status(
-                    btn_down,
-                    is_exist ? "completed" : "download",
-                    is_exist ? lang.completed : lang.download
-                );
-                li.appendChild(btn_down);
-                btn_down.onclick = () => this.click(btn_down, status_id, is_exist);
-            });
+        bindButton: function (container, id, kind, index) {
+            const existing = container.querySelector(":scope > ." + kind);
+            if (existing && id && existing.dataset.statusId === id &&
+                existing.dataset.index === (index || "")) return;
+            existing?.remove();
+            if (!id) return;
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "tmd-down " + kind;
+            btn.dataset.statusId = id;
+            btn.dataset.index = index || "";
+            btn.innerHTML = '<div><div><svg viewBox="0 0 24 24" width="18" height="18">' +
+                this.svg + "</svg></div></div>";
+            const saved = history.includes(id);
+            this.status(btn, saved ? "completed" : "download", saved ? lang.completed : lang.download);
+            btn.onclick = event => {
+                event.preventDefault();
+                event.stopPropagation();
+                this.click(btn, id, history.includes(id), index);
+            };
+            container.append(btn);
         },
         click: async function (btn, status_id, is_exist, index) {
             if (btn.classList.contains("loading")) return;
@@ -859,8 +828,11 @@ const TMD = (function () {
         language: {
             en: {
                 download: "Download",
-                download_all: "Download all", collecting: "Collecting", no_media: "No media found",
-                download_all_confirm: "Found {count} media files. Start downloading?",
+                download_all: "Download all", download_visible: "Download visible",
+                collecting: "Collecting", no_media: "No media found",
+                no_visible_media: "No media found in the visible area",
+                no_pending_media: "All visible media has already been downloaded",
+                download_all_confirm: "Found {count} visible media files. Start downloading?",
                 download_all_done: "Finished processing {count} media files.", rate_limited: "Rate limited, waiting",
                 download_all_failed: "Batch download failed: {error}",
                 completed: "Download Completed",
@@ -877,8 +849,11 @@ const TMD = (function () {
             },
             ja: {
                 download: "ダウンロード",
-                download_all: "すべて保存", collecting: "収集中", no_media: "メディアが見つかりません",
-                download_all_confirm: "{count} 件のメディアをダウンロードしますか？",
+                download_all: "すべて保存", download_visible: "表示中を保存",
+                collecting: "収集中", no_media: "メディアが見つかりません",
+                no_visible_media: "表示範囲内にメディアが見つかりません",
+                no_pending_media: "表示中のメディアはすべてダウンロード済みです",
+                download_all_confirm: "表示中の {count} 件のメディアをダウンロードしますか？",
                 download_all_done: "{count} 件の処理が完了しました。", rate_limited: "制限中、待機しています",
                 download_all_failed: "一括ダウンロードに失敗しました: {error}",
                 completed: "ダウンロード完了",
@@ -895,8 +870,11 @@ const TMD = (function () {
             },
             zh: {
                 download: "下载",
-                download_all: "下载全部", collecting: "正在收集", no_media: "未找到媒体",
-                download_all_confirm: "共找到 {count} 个媒体文件，是否开始下载？",
+                download_all: "下载全部", download_visible: "下载可见项",
+                collecting: "正在收集", no_media: "未找到媒体",
+                no_visible_media: "当前可视范围内未找到媒体",
+                no_pending_media: "当前可见媒体均已下载",
+                download_all_confirm: "当前可视范围内共找到 {count} 个媒体文件，是否开始下载？",
                 download_all_done: "已完成 {count} 个媒体文件的处理。", rate_limited: "遇到速率限制，正在等待",
                 download_all_failed: "批量下载失败：{error}",
                 completed: "下载完成",
@@ -913,8 +891,11 @@ const TMD = (function () {
             },
             "zh-Hant": {
                 download: "下載",
-                download_all: "下載全部", collecting: "正在收集", no_media: "未找到媒體",
-                download_all_confirm: "共找到 {count} 個媒體檔案，是否開始下載？",
+                download_all: "下載全部", download_visible: "下載可見項",
+                collecting: "正在收集", no_media: "未找到媒體",
+                no_visible_media: "目前可視範圍內未找到媒體",
+                no_pending_media: "目前可見媒體均已下載",
+                download_all_confirm: "目前可視範圍內共找到 {count} 個媒體檔案，是否開始下載？",
                 download_all_done: "已完成 {count} 個媒體檔案的處理。", rate_limited: "遇到速率限制，正在等待",
                 download_all_failed: "批量下載失敗：{error}",
                 completed: "下載完成",
@@ -932,6 +913,8 @@ const TMD = (function () {
         },
         css: `
 /* 信息流页面按钮 - 默认深浅色，hover 时蓝色 */
+button.tmd-down {border:0; background:transparent; padding:0; cursor:pointer;}
+.tmd-download-all {cursor:pointer; padding:.5em .9em; border-radius:1em;}
 .tmd-down {margin-left: 12px; order: 99;}
 
 /* 默认状态 - 深色文字 */
