@@ -46,7 +46,8 @@ const TMD = (function () {
             is_tweetdeck = host.indexOf("tweetdeck") >= 0;
             history = this.storage_obsolete();
             if (history.length) {
-                this.storage(history);
+                await this.storage(history);
+                history = await this.storage();
                 this.storage_obsolete(true);
             } else history = await this.storage();
             show_sensitive = GM_getValue("show_sensitive", false);
@@ -425,10 +426,10 @@ const TMD = (function () {
                     return;
                 }
                 let saveHistory = await GM_getValue("save_history", true);
-                await this.downloader.add(tasks, btn, saveHistory, is_exist, status_id);
+                await this.downloader.add(tasks, btn, saveHistory && !index, is_exist, status_id);
             } catch (error) {
                 console.error("TMD download failed", status_id, error);
-                this.status(btn, "failed", "MEDIA_NOT_FOUND");
+                this.status(btn, "failed", error?.message || "MEDIA_NOT_FOUND");
             }
         },
         downloader: (function () {
@@ -445,12 +446,13 @@ const TMD = (function () {
 
                     return new Promise((resolve) => {
                         let finish = () => {
+                            const ownerId = taskList[0]?.statusId || status_id;
                             if (completedCount + failedCount !== taskList.length) return;
                             if (!failedCount) {
                                 if (btn) this.status(btn, "completed", lang.completed);
-                                if (save_history && !is_exist) {
-                                    history.push(status_id);
-                                    this.storage(status_id);
+                                if (taskList.length && save_history && !history.includes(ownerId)) {
+                                    history.push(ownerId);
+                                    this.storage(ownerId);
                                 }
                             }
                             resolve({ completed: completedCount, failed: failedCount });
@@ -491,6 +493,7 @@ const TMD = (function () {
                                     name: task.name,
                                     onload: () => settle(true),
                                     onerror: (result) => settle(false, result),
+                                    ontimeout: () => settle(false, { error: "DOWNLOAD_TIMEOUT" }),
                                 });
                             } catch (error) {
                                 settle(false, error);
@@ -507,7 +510,7 @@ const TMD = (function () {
                     if (style) btn.style.cssText = style;
                 },
                 storage: async function (value) {
-                    let data = await GM_getValue("download_history", []);
+                    let data = GM_getValue("download_history", []);
                     let data_length = data.length;
                     if (value) {
                         if (Array.isArray(value)) data = data.concat(value);
@@ -537,7 +540,7 @@ const TMD = (function () {
                     }
                     notifier.firstChild.innerText = thread;
                     notifier.firstChild.nextElementSibling.innerText =
-                        tasks.length - thread - failed;
+                        tasks.length - thread;
                     if (failed > 0) notifier.lastChild.innerText = failed;
                     if (thread > 0 || tasks.length > 0 || failed > 0)
                         notifier.classList.add("running");
@@ -806,7 +809,7 @@ const TMD = (function () {
             return name ? cookies[name] : cookies;
         },
         storage: async function (value) {
-            let data = await GM_getValue("download_history", []);
+            let data = GM_getValue("download_history", []);
             let data_length = data.length;
             if (value) {
                 if (Array.isArray(value)) data = data.concat(value);
