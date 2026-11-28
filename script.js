@@ -14,6 +14,8 @@
 // @grant              GM_registerMenuCommand
 // @grant              GM_setValue
 // @grant              GM_getValue
+// @connect            cdn.syndication.twimg.com
+// @grant              GM_xmlhttpRequest
 // @grant              GM_download
 // @match              https://x.com/*
 // @match              https://twitter.com/*
@@ -240,34 +242,48 @@ const TMD = (function () {
         },
         createDownloadTasks: async function (status_id, index) {
             let out = (await GM_getValue("filename", filename)).split("\n").join("");
-            let json = await this.fetchJson(status_id);
-            let tweet = json.quoted_status_result?.result?.legacy?.media ||
-                json.quoted_status_result?.result?.legacy || json.legacy;
-            let user = json.core.user_results.result.legacy;
+            let json;
+            try {
+                json = await this.fetchJson(status_id);
+            } catch (error) {
+                if (error.status === 429) throw error;
+                json = await this.fetchPublicMedia(status_id);
+            }
+            let quoted = json.quoted_status_result?.result;
+            quoted = quoted?.tweet || quoted;
+            let originalMedia = json.legacy?.extended_entities?.media || json.legacy?.media;
+            let quotedMedia = quoted?.legacy?.extended_entities?.media || quoted?.legacy?.media;
+            let source = Array.isArray(originalMedia) ? json :
+                Array.isArray(quotedMedia) ? quoted : json;
+            let tweet = source?.legacy;
+            let userResult = source?.core?.user_results?.result;
+            let user = userResult && { ...userResult.legacy, ...userResult.core };
+            if (!tweet || !user) throw new Error("Tweet data is unavailable");
             let invalidChars = {
                 "\\": "＼", "/": "／", "|": "｜", "<": "＜", ">": "＞",
                 ":": "：", "*": "＊", "?": "？", '"': "＂", "\u200b": "",
                 "\u200c": "", "\u200d": "", "\u2060": "", "\ufeff": "", "🔞": ""
             };
             let invalid = /[\\/|<>*?:"\u200b-\u200d\u2060\ufeff]/g;
-            let replaceInvalid = (value) => value.replace(invalid, (char) => invalidChars[char]);
+            let replaceInvalid = (value) => String(value ?? "")
+                .replace(invalid, (char) => invalidChars[char]);
             let datetime = out.match(/\{date-time(-local)?:[^{}]+\}/)
                 ? replaceInvalid(out.match(/\{date-time(?:-local)?:([^{}]+)\}/)[1])
                 : "YYYYMMDD-hhmmss";
-            let medias = tweet.extended_entities?.media;
+            let medias = tweet.extended_entities?.media || tweet.media;
             if (!Array.isArray(medias)) return [];
             if (index) medias = medias[index - 1] ? [medias[index - 1]] : [];
             return medias.map((media, i) => {
-                let url = media.type === "photo" ? media.media_url_https + ":orig" :
-                    media.video_info.variants.filter((v) => v.content_type === "video/mp4")
+                let url = media.type === "photo" ? (media.media_url_https && media.media_url_https + ":orig") :
+                    (media.video_info?.variants || []).filter((v) => v.content_type === "video/mp4")
                         .sort((a, b) => b.bitrate - a.bitrate)[0]?.url;
-                if (!url) return null;
+                if (!url) throw new Error("Media URL unavailable");
                 let file = url.split("/").pop().split(/[:?]/).shift();
                 let info = {
-                    "status-id": status_id, "user-name": replaceInvalid(user.name).replace(/🔞/g, ""),
+                    "status-id": source.rest_id || tweet.id_str || status_id, "user-name": replaceInvalid(user.name).replace(/🔞/g, ""),
                     "user-id": user.screen_name, "date-time": this.formatDate(tweet.created_at, datetime),
                     "date-time-local": this.formatDate(tweet.created_at, datetime, true),
-                    "full-text": replaceInvalid(tweet.full_text.split("\n").join(" ")
+                    "full-text": replaceInvalid((tweet.full_text || "").split("\n").join(" ")
                         .replace(/\s*https:\/\/t\.co\/\w+/g, "")),
                     "file-name": file.split(".").shift(), "file-ext": file.split(".").pop(),
                     "file-type": media.type.replace("animated_", "")
@@ -276,7 +292,7 @@ const TMD = (function () {
                     ((medias.length > 1 || index) && !out.match("{file-name}")
                         ? "-" + (index ? index - 1 : i) : "") + ".{file-ext}")
                     .replace(/\{([^{}:]+)(:[^{}]+)?\}/g, (m, key) => info[key]);
-                return { url, name };
+                return { url, name, statusId: source.rest_id || tweet.id_str || status_id };
             }).filter(Boolean);
         },
         mapLimit: async function (items, limit, worker) {
@@ -681,6 +697,22 @@ const TMD = (function () {
                 wapper.remove();
             };
         },
+        fetchPublicMedia: async function (id) {
+            const token = ((Number(id) / 1e15) * Math.PI).toString(36).replace(/[0.]/g, "");
+            const data = await new Promise((resolve, reject) => GM_xmlhttpRequest({
+                url: "https://cdn.syndication.twimg.com/tweet-result?" +
+                    new URLSearchParams({id, lang: "en", token}),
+                method: "GET", anonymous: true, responseType: "json", timeout: 15000,
+                onload: res => res.status === 200 ? resolve(res.response) :
+                    reject(new Error("Syndication HTTP " + res.status)),
+                onerror: () => reject(new Error("Syndication request failed")),
+                ontimeout: () => reject(new Error("Syndication timeout"))
+            }));
+            if (data?.id_str !== id || !data.user || !data.mediaDetails?.length)
+                throw new Error("Public media unavailable");
+            return {legacy: {full_text: data.text, created_at: data.created_at, media: data.mediaDetails},
+                core: {user_results: {result: {legacy: data.user}}}};
+        },
         fetchJson: async function (status_id, retry = 0) {
             let base_url = `https://${host}/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId`;
             let variables = {
@@ -742,18 +774,21 @@ const TMD = (function () {
                 "x-twitter-client-language": cookies.lang,
                 "x-csrf-token": cookies.ct0,
             };
-            if (cookies.ct0.length == 32) headers["x-guest-token"] = cookies.gt;
+            if (!cookies.ct0) delete headers["x-csrf-token"];
+            if (!cookies.lang) delete headers["x-twitter-client-language"];
+            if (cookies.gt && !cookies.ct0) headers["x-guest-token"] = cookies.gt;
             let response = await fetch(url, { headers: headers });
-            if (response.status === 429 && retry < 6) {
+            if (response.status === 429 && retry < 1) {
                 let retryAfter = Number(response.headers.get("retry-after"));
                 let reset = Number(response.headers.get("x-rate-limit-reset"));
                 let wait = retryAfter ? retryAfter * 1000 :
                     reset ? Math.max(1000, reset * 1000 - Date.now()) :
                     Math.min(60000, 5000 * Math.pow(2, retry));
+                if (wait > 15000) throw Object.assign(new Error("X rate limit"), {status: 429});
                 await this.sleep(wait);
                 return this.fetchJson(status_id, retry + 1);
             }
-            if (!response.ok) throw new Error(`Twitter API HTTP ${response.status}`);
+            if (!response.ok) throw Object.assign(new Error(`Twitter API HTTP ${response.status}`), {status: response.status});
             let tweet_detail = await response.json();
             let tweet_result = tweet_detail.data.tweetResult.result;
             return tweet_result.tweet || tweet_result;
