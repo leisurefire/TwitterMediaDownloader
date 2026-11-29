@@ -19,7 +19,7 @@
 // @grant              GM_download
 // @match              https://x.com/*
 // @match              https://twitter.com/*
-// @version            2026.11.28.001
+// @version            2026.11.29.001
 // @downloadURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // @updateURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // ==/UserScript==
@@ -167,114 +167,114 @@ const TMD = (function () {
                 if (existing.dataset.path === location.pathname) return;
                 existing.remove();
             }
-            const tab = [...document.querySelectorAll('a[href]')].find(link =>
-                link.pathname === location.pathname && link.closest('[role="tablist"], nav, [role="navigation"]') &&
-                (link.matches('[role="tab"]') || link.closest('[role="tablist"]')));
-            const item = document.createElement("div");
+            const item = document.createElement("aside");
             item.className = "tmd-download-all-container";
             item.dataset.path = location.pathname;
+            const progress = document.createElement("output");
+            progress.setAttribute("aria-live", "polite");
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "tmd-download-all";
-            const span = document.createElement("span");
-            span.textContent = lang.download_visible;
-            btn.append(span);
-            item.append(btn);
-            let activate = (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                this.downloadAllMedia(btn);
+            btn.textContent = lang.batch;
+            item.append(progress, btn);
+            document.body.append(item);
+            let controller;
+            btn.onclick = async () => {
+                if (controller) {
+                    controller.abort();
+                    btn.disabled = true;
+                    return;
+                }
+                controller = new AbortController();
+                btn.textContent = lang.stop;
+                const active = () => !controller.signal.aborted && item.isConnected &&
+                    item.dataset.path === location.pathname;
+                try {
+                    await this.downloadAllMedia(active, progress);
+                } catch (error) {
+                    progress.textContent = lang.download_all_failed.replace("{error}", error.message);
+                } finally {
+                    if (!active() && item.isConnected) progress.textContent += " · " + lang.stopped;
+                    btn.disabled = false;
+                    btn.textContent = lang.batch;
+                    controller = null;
+                }
             };
-            btn.addEventListener("click", activate);
-            if (tab) (tab.closest('[role="tablist"]') || tab.parentElement).append(item);
-            else {
-                item.style.cssText = "position:fixed;bottom:4rem;right:1rem;z-index:1000";
-                document.body.append(item);
-            }
         },
-        downloadAllMedia: async function (btn) {
-            if (btn.classList.contains("loading")) return;
-            btn.classList.add("loading");
-            let originalTitle = btn.title;
-            let label = Array.from(btn.querySelectorAll("span")).find(
-                (node) => !node.querySelector("span")
-            );
-            let originalLabel = label?.textContent;
+        downloadAllMedia: async function (active, progress) {
+            const seen = new Set();
+            const path = location.pathname;
+            const root = () => document.querySelector('[data-testid="primaryColumn"]') ||
+                document.querySelector('main, [role="main"]');
+            const firstCard = root()?.querySelector(cardSelector);
+            let scroller = firstCard?.parentElement || root();
+            while (scroller && !(scroller.scrollHeight > scroller.clientHeight &&
+                /auto|scroll/.test(getComputedStyle(scroller).overflowY))) {
+                scroller = scroller.parentElement;
+            }
+            scroller ||= document.scrollingElement;
+            const start = scroller.scrollTop;
+            let quiet = 0;
+            let busy = 0;
             try {
-                // Media tabs use virtualized list items rather than tweet articles.
-                // Take one snapshot of the viewport so X cannot recycle cards while
-                // a batch is being collected.
-                let visibleIds = this.getVisibleMediaStatusIds();
-                let ids = visibleIds.filter((id) => history.indexOf(id) < 0);
-                btn.title = `${lang.collecting}: ${ids.length}`;
-                if (label) label.textContent = `${lang.collecting}: ${ids.length}`;
-                if (!ids.length) {
-                    alert(visibleIds.length ? lang.no_pending_media : lang.no_visible_media);
-                    return;
+                scroller.scrollTop = 0;
+                await this.sleep(600);
+                while (active() && quiet < 8) {
+                    const column = root();
+                    const before = seen.size;
+                    if (column) this.getMediaStatusIds(column).forEach(id => seen.add(id));
+                    progress.textContent = lang.collecting + " · " + seen.size;
+                    const bottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+                    const loading = !column || column.querySelector('[role="progressbar"], [aria-busy="true"]');
+                    if (column?.querySelector('[data-testid="retry"]')) throw new Error(lang.stalled);
+                    busy = bottom && loading && seen.size === before ? busy + 1 : 0;
+                    if (busy >= 40) throw new Error(lang.stalled);
+                    quiet = bottom && !loading && seen.size === before ? quiet + 1 : 0;
+                    scroller.scrollTop += Math.max(1, Math.floor(scroller.clientHeight * 0.75));
+                    await this.sleep(bottom ? 750 : 350);
                 }
-                let results = await this.mapLimit(ids, 2, async (id) => {
-                    try { return { id, tasks: await this.createDownloadTasks(id) }; }
-                    catch (error) {
-                        console.error("TMD batch parse failed", id, error);
-                        return { id, tasks: [], error };
-                    }
-                });
-                let groups = results.filter((result) => result.tasks.length);
-                let parseFailures = results.filter((result) => result.error);
-                let total = groups.reduce((count, result) => count + result.tasks.length, 0);
-                if (!total) {
-                    if (parseFailures.length) throw parseFailures[0].error;
-                    alert(results.some(result => result.tasks.length) ? lang.no_pending_media : lang.no_visible_media);
-                    return;
-                }
-                if (!confirm(lang.download_all_confirm.replace("{count}", total))) return;
-
-                // A batch is deliberately a sequence of normal per-tweet downloads.
-                // This keeps browser download prompts, history and error handling in
-                // the same path as clicking every tweet's download button by hand.
-                let saveHistory = await GM_getValue("save_history", true);
-                let completed = 0;
-                let failed = 0;
-                for (let group of groups) {
-                    let result = await this.downloader.add(
-                        group.tasks,
-                        null,
-                        saveHistory,
-                        history.indexOf(group.id) >= 0,
-                        group.id
-                    );
-                    completed += result.completed;
-                    failed += result.failed;
-                    btn.title = `${completed + failed}/${total}`;
-                    if (label) label.textContent = `${completed + failed}/${total}`;
-                }
-                if (failed || parseFailures.length) {
-                    throw new Error(
-                        `${completed}/${total} media downloaded; ` +
-                        `${failed} file(s) and ${parseFailures.length} item(s) failed`
-                    );
-                }
-                alert(lang.download_all_done.replace("{count}", completed));
-            } catch (error) {
-                console.error("TMD batch download failed", error);
-                alert(lang.download_all_failed.replace("{error}", error?.message || error));
             } finally {
-                btn.classList.remove("loading");
-                btn.title = originalTitle;
-                if (label) label.textContent = originalLabel;
+                if (location.pathname === path) scroller.scrollTop = start;
             }
+            if (!active()) return;
+            const saved = new Set(GM_getValue("download_history", history));
+            const pending = [...seen].filter(id => !saved.has(id));
+            if (!pending.length) {
+                progress.textContent = seen.size ? lang.nothing : lang.no_media;
+                return;
+            }
+            if (!confirm(lang.confirmPosts.replace("{count}", pending.length))) {
+                progress.textContent = "";
+                return;
+            }
+            const remember = GM_getValue("save_history", true);
+            let files = 0, failures = 0;
+            for (const [i, id] of pending.entries()) {
+                if (!active()) break;
+                progress.textContent = lang.download + " · " + (i + 1) + "/" + pending.length;
+                try {
+                    if (saved.has(id) || history.includes(id)) continue;
+                    const tasks = await this.createDownloadTasks(id);
+                    if (!active()) break;
+                    if (!tasks.length) { failures++; continue; }
+                    const owner = tasks[0].statusId;
+                    if (saved.has(owner) || history.includes(owner)) continue;
+                    const result = await this.downloader.add(tasks, null, remember, false, id);
+                    files += result.completed;
+                    if (result.failed) failures++;
+                    else saved.add(owner);
+                } catch (error) {
+                    failures++;
+                    console.warn("TMD batch", id, error);
+                    if (error.status === 429) throw error;
+                }
+            }
+            progress.textContent = lang.download_all_done.replace("{count}", files);
+            if (failures) progress.textContent += " · " + lang.failures + " " + failures;
         },
-        getVisibleMediaStatusIds: function () {
-            let viewportWidth = window.innerWidth || document.documentElement.clientWidth;
-            let viewportHeight = window.innerHeight || document.documentElement.clientHeight;
-            let ids = new Set();
-            const root = document.querySelector('[data-testid="primaryColumn"], main, [role="main"]') || document;
+        getMediaStatusIds: function (root) {
+            const ids = new Set();
             root.querySelectorAll(cardSelector + ', a[href*="/photo/"], a[href*="/video/"]').forEach((item) => {
-                let rect = item.getBoundingClientRect();
-                let visible = rect.width > 0 && rect.height > 0 &&
-                    rect.bottom > 0 && rect.right > 0 &&
-                    rect.top < viewportHeight && rect.left < viewportWidth;
-                if (!visible) return;
                 let id;
                 if (item.matches("article")) id = this.articleId(item);
                 else if (!item.closest("article")) id = this.statusId(
@@ -337,13 +337,6 @@ const TMD = (function () {
                     .replace(/\{([^{}:]+)(:[^{}]+)?\}/g, (m, key) => info[key]);
                 return { url, name, statusId: source.rest_id || tweet.id_str || status_id };
             }).filter(Boolean);
-        },
-        mapLimit: async function (items, limit, worker) {
-            let results = new Array(items.length), next = 0;
-            await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-                while (next < items.length) { let i = next++; results[i] = await worker(items[i]); }
-            }));
-            return results;
         },
         sleep: function (ms) { return new Promise((resolve) => setTimeout(resolve, ms)); },
         addButtonTo: function (article) {
@@ -828,11 +821,14 @@ const TMD = (function () {
         language: {
             en: {
                 download: "Download",
-                download_all: "Download all", download_visible: "Download visible",
+                batch: "Download missing media",
+                stop: "Stop",
+                stopped: "Stopped",
+                nothing: "No pending posts found",
+                confirmPosts: "Download media from {count} pending posts?",
+                stalled: "Timeline loading stalled",
+                failures: "Failed posts",
                 collecting: "Collecting", no_media: "No media found",
-                no_visible_media: "No media found in the visible area",
-                no_pending_media: "All visible media has already been downloaded",
-                download_all_confirm: "Found {count} visible media files. Start downloading?",
                 download_all_done: "Finished processing {count} media files.", rate_limited: "Rate limited, waiting",
                 download_all_failed: "Batch download failed: {error}",
                 completed: "Download Completed",
@@ -849,11 +845,14 @@ const TMD = (function () {
             },
             ja: {
                 download: "ダウンロード",
-                download_all: "すべて保存", download_visible: "表示中を保存",
+                batch: "未保存メディアを保存",
+                stop: "停止",
+                stopped: "停止しました",
+                nothing: "未保存の投稿はありません",
+                confirmPosts: "未保存の投稿 {count} 件からダウンロードしますか？",
+                stalled: "タイムラインの読み込みが停止しました",
+                failures: "失敗した投稿",
                 collecting: "収集中", no_media: "メディアが見つかりません",
-                no_visible_media: "表示範囲内にメディアが見つかりません",
-                no_pending_media: "表示中のメディアはすべてダウンロード済みです",
-                download_all_confirm: "表示中の {count} 件のメディアをダウンロードしますか？",
                 download_all_done: "{count} 件の処理が完了しました。", rate_limited: "制限中、待機しています",
                 download_all_failed: "一括ダウンロードに失敗しました: {error}",
                 completed: "ダウンロード完了",
@@ -870,11 +869,14 @@ const TMD = (function () {
             },
             zh: {
                 download: "下载",
-                download_all: "下载全部", download_visible: "下载可见项",
+                batch: "下载全部未下载媒体",
+                stop: "停止",
+                stopped: "已停止",
+                nothing: "未发现待下载帖子",
+                confirmPosts: "从扫描到的 {count} 条待下载帖子下载媒体？",
+                stalled: "时间线加载中断，请稍后重试",
+                failures: "失败帖子",
                 collecting: "正在收集", no_media: "未找到媒体",
-                no_visible_media: "当前可视范围内未找到媒体",
-                no_pending_media: "当前可见媒体均已下载",
-                download_all_confirm: "当前可视范围内共找到 {count} 个媒体文件，是否开始下载？",
                 download_all_done: "已完成 {count} 个媒体文件的处理。", rate_limited: "遇到速率限制，正在等待",
                 download_all_failed: "批量下载失败：{error}",
                 completed: "下载完成",
@@ -891,11 +893,14 @@ const TMD = (function () {
             },
             "zh-Hant": {
                 download: "下載",
-                download_all: "下載全部", download_visible: "下載可見項",
+                batch: "下載全部未下載媒體",
+                stop: "停止",
+                stopped: "已停止",
+                nothing: "未發現待下載貼文",
+                confirmPosts: "從掃描到的 {count} 則待下載貼文下載媒體？",
+                stalled: "時間線載入中斷，請稍後重試",
+                failures: "失敗貼文",
                 collecting: "正在收集", no_media: "未找到媒體",
-                no_visible_media: "目前可視範圍內未找到媒體",
-                no_pending_media: "目前可見媒體均已下載",
-                download_all_confirm: "目前可視範圍內共找到 {count} 個媒體檔案，是否開始下載？",
                 download_all_done: "已完成 {count} 個媒體檔案的處理。", rate_limited: "遇到速率限制，正在等待",
                 download_all_failed: "批量下載失敗：{error}",
                 completed: "下載完成",
@@ -914,6 +919,7 @@ const TMD = (function () {
         css: `
 /* 信息流页面按钮 - 默认深浅色，hover 时蓝色 */
 button.tmd-down {border:0; background:transparent; padding:0; cursor:pointer;}
+.tmd-download-all-container {position:fixed; bottom:4rem; right:1rem; z-index:1000;}
 .tmd-download-all {cursor:pointer; padding:.5em .9em; border-radius:1em;}
 .tmd-down {margin-left: 12px; order: 99;}
 
