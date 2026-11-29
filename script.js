@@ -19,7 +19,7 @@
 // @grant              GM_download
 // @match              https://x.com/*
 // @match              https://twitter.com/*
-// @version            2026.11.29.001
+// @version            2026.11.30.001
 // @downloadURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // @updateURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // ==/UserScript==
@@ -53,6 +53,15 @@ const TMD = (function () {
                 this.storage_obsolete(true);
             } else history = await this.storage();
             show_sensitive = GM_getValue("show_sensitive", false);
+            const syncTheme = () => {
+                const rgb = getComputedStyle(document.body).backgroundColor.match(/[\d.]+/g);
+                const dark = rgb && Number(rgb[3] ?? 1) > 0 && Number(rgb[0]) < 100;
+                document.documentElement.dataset.tmdTheme = dark ? "dark" : "light";
+            };
+            syncTheme();
+            new MutationObserver(syncTheme).observe(document.body, {
+                attributes: true, attributeFilter: ["style", "class"]
+            });
             document.head.insertAdjacentHTML(
                 "beforeend",
                 "<style>" + this.css + (show_sensitive ? this.css_ss : "") + "</style>"
@@ -585,7 +594,7 @@ const TMD = (function () {
             let clear_history = $element(
                 save_history_label,
                 "label",
-                "display: inline-block; margin: 0 10px; color: blue;",
+                "display: inline-block; margin: 0 10px; color: LinkText; text-decoration: underline; cursor: pointer;",
                 lang.dialog.clear_history
             );
             clear_history.onclick = () => {
@@ -924,21 +933,28 @@ const TMD = (function () {
         },
         css: `
 /* 信息流页面按钮 - 默认深浅色，hover 时蓝色 */
+:root {--tmd-surface:white;--tmd-text:#0f1419;--tmd-line:#cfd9de;--tmd-muted:#536471;}
+:root[data-tmd-theme="dark"] {--tmd-surface:#15202b;--tmd-text:#eff3f4;--tmd-line:#536471;--tmd-muted:#8b98a5;}
 button.tmd-down {border:0; background:transparent; padding:0; cursor:pointer;}
 .tmd-download-all-container {
-  position:fixed; inset:auto 1rem max(4rem,env(safe-area-inset-bottom)) auto; z-index:1000;
-  display:grid; justify-items:end; gap:.4rem; max-width:min(24rem,90vw);
-  font:500 14px/1.4 system-ui,sans-serif; color-scheme:light dark;
+  position:fixed; left:50%; bottom:calc(1rem + env(safe-area-inset-bottom));
+  transform:translateX(-50%); z-index:1000;
+  display:grid; justify-items:center; gap:.4rem; max-width:min(24rem,90vw);
+  font:500 15px/1.35 TwitterChirp,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
 }
+@media (max-width:700px) {
+  .tmd-download-all-container {bottom:calc(4.5rem + env(safe-area-inset-bottom));}
+}
+.tmd-download-all-container output:empty {display:none;}
 .tmd-download-all-container output:not(:empty), .tmd-download-all {
-  padding:.55rem .95rem; border-radius:1rem; box-shadow:0 2px 10px #0002;
+  padding:8px 16px; border-radius:9999px; box-shadow:0 2px 8px #0002;
 }
-.tmd-download-all-container output:not(:empty) {background:Canvas;color:CanvasText;}
-.tmd-download-all {border:0;background:#1268a1;color:white;font:inherit;font-weight:650;cursor:pointer;}
+.tmd-download-all-container output:not(:empty) {background:var(--tmd-surface);color:var(--tmd-text);border:1px solid var(--tmd-line);}
+.tmd-download-all {min-height:36px;border:1px solid transparent;background:var(--tmd-text);color:var(--tmd-surface);font:inherit;font-weight:700;cursor:pointer;}
 .tmd-down:focus-visible,.tmd-download-all:focus-visible {outline:3px solid #1d9bf0;outline-offset:2px;}
 button.tmd-post {min-width:34px;min-height:34px;border-radius:50%;}
 button.tmd-post:hover {background:#1d9bf01c;}
-.tmd-settings {color-scheme:light dark;background:Canvas!important;color:CanvasText!important;
+.tmd-settings {background:var(--tmd-surface)!important;color:var(--tmd-text)!important;border-radius:16px!important;
   padding:1rem;box-sizing:border-box;max-width:94vw;max-height:90vh;overflow:auto;
   box-shadow:0 16px 50px #0004;font:14px/1.5 system-ui,sans-serif;}
 .tmd-settings input {max-width:100%;box-sizing:border-box;accent-color:#1268a1;}
@@ -1205,6 +1221,15 @@ button.tmd-post:hover {background:#1d9bf01c;}
 
 :hover > .tmd-down.tmd-img, .tmd-img.loading, .tmd-img.completed, .tmd-img.failed {display: block !important;}
 .tweet-detail-action-item {width: 20% !important;}
+.tmd-settings textarea {background:var(--tmd-surface);color:var(--tmd-text);border:1px solid var(--tmd-line);border-radius:8px;}
+.tmd-settings .tmd-tag {color:var(--tmd-text);border-color:var(--tmd-line);}
+.tmd-settings .tmd-btn {background:var(--tmd-text);color:var(--tmd-surface);}
+.tmd-notifier {background:var(--tmd-surface);color:var(--tmd-text);border-color:var(--tmd-line);}
+button.tmd-down svg {color:var(--tmd-muted);}
+button.tmd-down:hover svg {color:#1d9bf0;}
+.tmd-down g.completed path,.tmd-down g.loading path,.tmd-down g.loading circle {stroke:currentColor;}
+.tmd-download-all:hover {filter:brightness(.91);}
+
 `,
         css_ss: `
 /* show sensitive in media tab */
