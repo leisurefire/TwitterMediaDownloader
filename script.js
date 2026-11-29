@@ -34,15 +34,17 @@ const TMD = (function () {
     const cardSelector = 'article, li[role="listitem"], [data-testid="mediaGridItem"]';
     return {
         init: async function () {
+            const locale = (document.documentElement.lang || navigator.language).toLowerCase();
+            const languageKey = /^zh-(?:hant|tw|hk|mo)(?:-|$)/.test(locale)
+                ? "zh-Hant" : locale.split("-")[0];
+            lang = this.language[languageKey] || this.language.en;
             GM_registerMenuCommand(
-                (this.language[navigator.language] || this.language.en).settings,
+                lang.settings,
                 this.settings
             );
             GM_registerMenuCommand("Export History (Markdown)", async () =>
                 this.exportHistory()
             );
-            lang =
-                this.language[document.querySelector("html").lang] || this.language.en;
             host = location.hostname;
             history = this.storage_obsolete();
             if (history.length) {
