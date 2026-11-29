@@ -549,6 +549,10 @@ const TMD = (function () {
                 "div",
                 "position: absolute; left: 50%; top: 50%; transform: translateX(-50%) translateY(-50%); width: fit-content; width: -moz-fit-content; background-color: #f3f3f3; border: 1px solid #ccc; border-radius: 10px; color: black;"
             );
+            wapper.style.zIndex = "10010";
+            dialog.className = "tmd-settings";
+            dialog.setAttribute("role", "dialog");
+            dialog.setAttribute("aria-label", lang.dialog.title);
             let title = $element(
                 dialog,
                 "h3",
@@ -919,8 +923,23 @@ const TMD = (function () {
         css: `
 /* 信息流页面按钮 - 默认深浅色，hover 时蓝色 */
 button.tmd-down {border:0; background:transparent; padding:0; cursor:pointer;}
-.tmd-download-all-container {position:fixed; bottom:4rem; right:1rem; z-index:1000;}
-.tmd-download-all {cursor:pointer; padding:.5em .9em; border-radius:1em;}
+.tmd-download-all-container {
+  position:fixed; inset:auto 1rem max(4rem,env(safe-area-inset-bottom)) auto; z-index:1000;
+  display:grid; justify-items:end; gap:.4rem; max-width:min(24rem,90vw);
+  font:500 14px/1.4 system-ui,sans-serif; color-scheme:light dark;
+}
+.tmd-download-all-container output:not(:empty), .tmd-download-all {
+  padding:.55rem .95rem; border-radius:1rem; box-shadow:0 2px 10px #0002;
+}
+.tmd-download-all-container output:not(:empty) {background:Canvas;color:CanvasText;}
+.tmd-download-all {border:0;background:#1268a1;color:white;font:inherit;font-weight:650;cursor:pointer;}
+.tmd-down:focus-visible,.tmd-download-all:focus-visible {outline:3px solid #1d9bf0;outline-offset:2px;}
+button.tmd-post {min-width:34px;min-height:34px;border-radius:50%;}
+button.tmd-post:hover {background:#1d9bf01c;}
+.tmd-settings {color-scheme:light dark;background:Canvas!important;color:CanvasText!important;
+  padding:1rem;box-sizing:border-box;max-width:94vw;max-height:90vh;overflow:auto;
+  box-shadow:0 16px 50px #0004;font:14px/1.5 system-ui,sans-serif;}
+.tmd-settings input {max-width:100%;box-sizing:border-box;accent-color:#1268a1;}
 .tmd-down {margin-left: 12px; order: 99;}
 
 /* 默认状态 - 深色文字 */
