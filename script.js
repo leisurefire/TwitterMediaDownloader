@@ -15,8 +15,13 @@
 // @grant              GM_setValue
 // @grant              GM_getValue
 // @connect            cdn.syndication.twimg.com
+// @connect            pbs.twimg.com
+// @connect            video.twimg.com
 // @grant              GM_xmlhttpRequest
 // @grant              GM_download
+// @grant              unsafeWindow
+// @run-at             document-start
+// @noframes
 // @match              https://x.com/*
 // @match              https://twitter.com/*
 // @version            2026.11.30.001
@@ -30,10 +35,126 @@
 const filename =
     "twitter_{user-name}(@{user-id})_{date-time}_{status-id}_{file-type}";
 const TMD = (function () {
-    let lang, host, history, show_sensitive;
+    let lang, history, show_sensitive;
     const cardSelector = 'article, li[role="listitem"], [data-testid="mediaGridItem"]';
+    const cache = new Map();
+    const previews = new Map();
+    let refreshGrid, relayQuery = "Rmw8uYjnKGzhFtcqQVlvRQ";
+    const relayFlags = {
+        xclientsfeaturesappviewerisloggedin: false,
+        replydownvoteenabled: false,
+        xclientsfeaturestweetcomponentspostctapostctafetchenabled: true,
+        xclientsfeaturestweetcomponentsgrokanalyzepost: true,
+        xclientsfeaturestranslationgroktranslatedpostenabled: true,
+        xclientsfeaturestranslationnoteautotranslationenabled: true,
+        brandpartnerlabelenabled: false,
+        brandpartnerreviewenabled: false,
+        xclientsfeaturestweetcomponentsmediavideochaptersfetchenabled: false,
+        brandpartnertaggingenabled: false,
+        composerv2enabled: false,
+        xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabled: true,
+        xclientsfeaturestweetsportspostcontextenabled: true
+    };
+    const previewKey = url => url?.match(/^https:\/\/pbs\.twimg\.com\/(media\/[^.:?]+|[^/]*thumb\/[^.?]+)(?:[.?]|$)/)?.[1];
+    const mediaUrl = media => {
+        if (media.type === "photo") {
+            const url = media.media_url_https;
+            if (!url?.startsWith("https://pbs.twimg.com/media/")) return;
+            const path = url.split(/[?#]/)[0].replace(/:\w+$/, "");
+            if (/\.(jpg|jpeg|png|webp|avif)$/i.test(path)) return path + ":orig";
+            const format = new URL(url).searchParams.get("format");
+            if (/^(jpg|jpeg|png|webp|avif)$/i.test(format)) return path + "." + format + ":orig";
+            return;
+        }
+        return media.video_info?.variants?.filter(v => v.content_type === "video/mp4" &&
+            v.url?.startsWith("https://video.twimg.com/"))
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0]?.url;
+    };
+    function readPost(value) {
+        const node = value?.tweet || value;
+        const {legacy, details} = node || {};
+        const id = node?.rest_id || legacy?.id_str;
+        const user = node?.core?.user_results?.result;
+        const media = [node?.media_entities2, node?.media_entities, legacy?.extended_entities?.media,
+            legacy?.media, legacy?.entities?.media].find(items => Array.isArray(items) && items.length);
+        if (!/^\d+$/.test(id) || !media || !user) return;
+        // Keep only the fields needed for a later download, even on long timelines.
+        return {
+            id, media: media.map(item => ({type: item.type, preview: item.media_url_https, url: mediaUrl(item)})),
+            user: {screen_name: user.core?.screen_name || user.legacy?.screen_name,
+                name: user.core?.name || user.legacy?.name},
+            text: details?.full_text ?? legacy?.full_text,
+            // MediaGridTile omits details. X snowflake IDs encode the creation time.
+            date: details?.created_at_ms != null ? Number(details.created_at_ms) :
+                legacy?.created_at || details?.created_at || Math.floor(Number(id) / 4194304) + 1288834974657
+        };
+    }
+    function cacheTimeline(payload) {
+        function visit(node) {
+            if (!node || typeof node !== "object") return;
+            if (node.rest_id && node.core?.user_results) {
+                const post = readPost(node);
+                if (post) {
+                    const previous = cache.get(post.id);
+                    if (!previous || !previous.media.every(item => item.url) ||
+                        (post.media.every(item => item.url) && post.text != null)) {
+                        cache.set(post.id, post);
+                        for (const item of post.media) {
+                            const key = previewKey(item.preview);
+                            if (key) previews.set(key, post.id);
+                        }
+                    }
+                }
+            }
+            for (const child of Object.values(node)) visit(child);
+        }
+        visit(payload?.data);
+        while (cache.size > 600) cache.delete(cache.keys().next().value);
+        while (previews.size > 2400) previews.delete(previews.keys().next().value);
+        refreshGrid?.();
+    }
+    // Read only X's own GraphQL responses. Do not retain request headers or replay timeline requests.
+    function observeMedia(page) {
+        const matches = url => /^https:\/\/(?:api\.)?(?:x|twitter)\.com\/(?:i\/api\/)?graphql\/[\w-]+\/[\w]*(?:Tweet|Timeline|UserMedia|MediaGrid)/i.test(url);
+        const inspect = (url, data) => {
+            const query = url.match(/^https:\/\/api\.x\.com\/graphql\/([\w-]+)\/TweetResultByRestId\?/);
+            if (query && data?.data?.tweet_result_by_rest_id) {
+                relayQuery = query[1];
+                const vars = JSON.parse(new URL(url).searchParams.get("variables") || "{}");
+                for (const [key, value] of Object.entries(vars)) {
+                    const flag = key.match(/^__relay_internal__pv__(\w+)relayprovider$/);
+                    if (flag && typeof value === "boolean") relayFlags[flag[1]] = value;
+                }
+            }
+            cacheTimeline(data);
+        };
+        const original = page.fetch;
+        page.fetch = function (...args) {
+            const request = original.apply(this, args);
+            request.then(response => {
+                if (response.ok && matches(response.url))
+                    return response.clone().json().then(data => inspect(response.url, data));
+            }).catch(() => {});
+            return request;
+        };
+        const xhr = page.XMLHttpRequest.prototype;
+        const send = xhr.send;
+        xhr.send = function (...args) {
+            this.addEventListener("loadend", function () {
+                if (this.status !== 200 || !matches(this.responseURL)) return;
+                try {
+                    inspect(this.responseURL, this.responseType === "json" ? this.response : JSON.parse(this.responseText));
+                } catch { /* Non-JSON response */ }
+            }, {once: true});
+            return send.apply(this, args);
+        };
+    }
     return {
         init: async function () {
+            try { observeMedia(typeof unsafeWindow === "undefined" ? window : unsafeWindow); }
+            catch (error) { console.warn("TMD: using media links only", error); }
+            if (document.readyState === "loading")
+                await new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, {once: true}));
             const locale = (document.documentElement.lang || navigator.language).toLowerCase();
             const languageKey = /^zh-(?:hant|tw|hk|mo)(?:-|$)/.test(locale)
                 ? "zh-Hant" : locale.split("-")[0];
@@ -45,7 +166,6 @@ const TMD = (function () {
             GM_registerMenuCommand("Export History (Markdown)", async () =>
                 this.exportHistory()
             );
-            host = location.hostname;
             history = this.storage_obsolete();
             if (history.length) {
                 await this.storage(history);
@@ -130,24 +250,12 @@ const TMD = (function () {
             if (!fetch)
                 return `[Tweet] - ${tweet_id} (https://x.com/i/web/status/${tweet_id})`;
             let json = await this.fetchJson(tweet_id);
-            let tweet =
-                json.quoted_status_result?.result?.legacy?.media ||
-                json.quoted_status_result?.result?.legacy ||
-                json.legacy;
-            let user = json.core.user_results.result.legacy;
-            let user_name = user.name.replace(
-                /([\\/|*?:"\u200b-\u200d\u2060\ufeff]|🔞)/g,
-                (v) => invalid_chars[v]
-            );
-            let full_text = tweet.full_text
-                .split("\n")
-                .join(" ")
-                .replace(/\s*https:\/\/t\.co\/\w+/g, "")
-                .replace(
-                    /[\\/|<>*?:"\u200b-\u200d\u2060\ufeff]/g,
-                    (v) => invalid_chars[v]
-                );
-            return `[${user_name} (@${user.screen_name})](https://x.com/i/web/status/${tweet_id})\n>  ${full_text}\n`;
+            const user = json.core?.user_results?.result;
+            const profile = user?.core || user?.legacy;
+            const author = profile ? profile.name + " (@" + profile.screen_name + ")" : "Tweet " + tweet_id;
+            const text = (json.details?.full_text || json.legacy?.full_text || "")
+                .replace(/\s*https:\/\/t\.co\/\w+/g, "").replace(/\n/g, " ");
+            return "[" + author + "](https://x.com/i/web/status/" + tweet_id + ")\n>  " + text + "\n";
         },
         detect: function (node) {
             if (node.matches("article")) this.addButtonTo(node);
@@ -294,25 +402,21 @@ const TMD = (function () {
             });
             return [...ids];
         },
-        createDownloadTasks: async function (status_id, index) {
+        createDownloadTasks: async function (status_id, index, post = cache.get(status_id)) {
             let out = (await GM_getValue("filename", filename)).split("\n").join("");
-            let json;
-            try {
-                json = await this.fetchJson(status_id);
-            } catch (error) {
-                if (error.status === 429) throw error;
-                json = await this.fetchPublicMedia(status_id);
+            if (!post?.media.every(item => item.url) || (out.includes("{full-text}") && post.text == null)) {
+                try {
+                    const json = await this.fetchJson(status_id);
+                    const quoted = json.quoted_status_result?.result || json.quoted_tweet_results?.result;
+                    post = readPost(json) || readPost(quoted);
+                    if (!post?.media.every(item => item.url)) throw new Error("Incomplete media data");
+                } catch (error) {
+                    if (error.status === 429) throw error;
+                    post = readPost(await this.fetchPublicMedia(status_id));
+                }
             }
-            let quoted = json.quoted_status_result?.result;
-            quoted = quoted?.tweet || quoted;
-            let originalMedia = json.legacy?.extended_entities?.media || json.legacy?.media;
-            let quotedMedia = quoted?.legacy?.extended_entities?.media || quoted?.legacy?.media;
-            let source = Array.isArray(originalMedia) ? json :
-                Array.isArray(quotedMedia) ? quoted : json;
-            let tweet = source?.legacy;
-            let userResult = source?.core?.user_results?.result;
-            let user = userResult && { ...userResult.legacy, ...userResult.core };
-            if (!tweet || !user) throw new Error("Tweet data is unavailable");
+            if (!post) throw new Error("Tweet data is unavailable");
+            const {user} = post;
             let invalidChars = {
                 "\\": "＼", "/": "／", "|": "｜", "<": "＜", ">": "＞",
                 ":": "：", "*": "＊", "?": "？", '"': "＂", "\u200b": "",
@@ -324,20 +428,17 @@ const TMD = (function () {
             let datetime = out.match(/\{date-time(-local)?:[^{}]+\}/)
                 ? replaceInvalid(out.match(/\{date-time(?:-local)?:([^{}]+)\}/)[1])
                 : "YYYYMMDD-hhmmss";
-            let medias = tweet.extended_entities?.media || tweet.media;
-            if (!Array.isArray(medias)) return [];
+            let medias = post.media;
             if (index) medias = medias[index - 1] ? [medias[index - 1]] : [];
             return medias.map((media, i) => {
-                let url = media.type === "photo" ? (media.media_url_https && media.media_url_https + ":orig") :
-                    (media.video_info?.variants || []).filter((v) => v.content_type === "video/mp4")
-                        .sort((a, b) => b.bitrate - a.bitrate)[0]?.url;
+                const url = media.url;
                 if (!url) throw new Error("Media URL unavailable");
                 let file = url.split("/").pop().split(/[:?]/).shift();
                 let info = {
-                    "status-id": source.rest_id || tweet.id_str || status_id, "user-name": replaceInvalid(user.name).replace(/🔞/g, ""),
-                    "user-id": user.screen_name, "date-time": this.formatDate(tweet.created_at, datetime),
-                    "date-time-local": this.formatDate(tweet.created_at, datetime, true),
-                    "full-text": replaceInvalid((tweet.full_text || "").split("\n").join(" ")
+                    "status-id": post.id, "user-name": replaceInvalid(user.name || user.screen_name).replace(/🔞/g, ""),
+                    "user-id": replaceInvalid(user.screen_name), "date-time": this.formatDate(post.date, datetime),
+                    "date-time-local": this.formatDate(post.date, datetime, true),
+                    "full-text": replaceInvalid((post.text || "").split("\n").join(" ")
                         .replace(/\s*https:\/\/t\.co\/\w+/g, "")),
                     "file-name": file.split(".").shift(), "file-ext": file.split(".").pop(),
                     "file-type": media.type.replace("animated_", "")
@@ -346,7 +447,7 @@ const TMD = (function () {
                     ((medias.length > 1 || index) && !out.match("{file-name}")
                         ? "-" + (index ? index - 1 : i) : "") + ".{file-ext}")
                     .replace(/\{([^{}:]+)(:[^{}]+)?\}/g, (m, key) => info[key]);
-                return { url, name, statusId: source.rest_id || tweet.id_str || status_id };
+                return { url, name, statusId: post.id };
             }).filter(Boolean);
         },
         sleep: function (ms) { return new Promise((resolve) => setTimeout(resolve, ms)); },
@@ -690,63 +791,18 @@ const TMD = (function () {
             }));
             if (data?.id_str !== id || !data.user || !data.mediaDetails?.length)
                 throw new Error("Public media unavailable");
-            return {legacy: {full_text: data.text, created_at: data.created_at, media: data.mediaDetails},
+            return {rest_id: id, legacy: {full_text: data.text, created_at: data.created_at, media: data.mediaDetails},
                 core: {user_results: {result: {legacy: data.user}}}};
         },
         fetchJson: async function (status_id, retry = 0) {
-            let base_url = `https://${host}/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId`;
-            let variables = {
-                tweetId: status_id,
-                with_rux_injections: false,
-                includePromotedContent: true,
-                withCommunity: true,
-                withQuickPromoteEligibilityTweetFields: true,
-                withBirdwatchNotes: true,
-                withVoice: true,
-                withV2Timeline: true,
-            };
-            let features = {
-                articles_preview_enabled: true,
-                c9s_tweet_anatomy_moderator_badge_enabled: true,
-                communities_web_enable_tweet_community_results_fetch: false,
-                creator_subscriptions_quote_tweet_preview_enabled: false,
-                creator_subscriptions_tweet_preview_api_enabled: false,
-                freedom_of_speech_not_reach_fetch_enabled: true,
-                graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
-                longform_notetweets_consumption_enabled: false,
-                longform_notetweets_inline_media_enabled: true,
-                longform_notetweets_rich_text_read_enabled: false,
-                premium_content_api_read_enabled: false,
-                profile_label_improvements_pcf_label_in_post_enabled: true,
-                responsive_web_edit_tweet_api_enabled: false,
-                responsive_web_enhance_cards_enabled: false,
-                responsive_web_graphql_exclude_directive_enabled: false,
-                responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
-                responsive_web_graphql_timeline_navigation_enabled: false,
-                responsive_web_grok_analysis_button_from_backend: false,
-                responsive_web_grok_analyze_button_fetch_trends_enabled: false,
-                responsive_web_grok_analyze_post_followups_enabled: false,
-                responsive_web_grok_image_annotation_enabled: false,
-                responsive_web_grok_share_attachment_enabled: false,
-                responsive_web_grok_show_grok_translated_post: false,
-                responsive_web_jetfuel_frame: false,
-                responsive_web_media_download_video_enabled: false,
-                responsive_web_twitter_article_tweet_consumption_enabled: true,
-                rweb_tipjar_consumption_enabled: true,
-                rweb_video_screen_enabled: false,
-                standardized_nudges_misinfo: true,
-                tweet_awards_web_tipping_enabled: false,
-                tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
-                tweetypie_unmention_optimization_enabled: false,
-                verified_phone_label_enabled: false,
-                view_counts_everywhere_api_enabled: true,
-            };
-            let url = encodeURI(
-                `${base_url}?variables=${JSON.stringify(
-                    variables
-                )}&features=${JSON.stringify(features)}`
-            );
-            let cookies = this.getCookie();
+            const cookies = this.getCookie();
+            const variables = {restId: status_id, withFocalTweet: true};
+            for (const [flag, enabled] of Object.entries(relayFlags)) {
+                variables["__relay_internal__pv__" + flag + "relayprovider"] =
+                    flag === "xclientsfeaturesappviewerisloggedin" ? !!cookies.ct0 : enabled;
+            }
+            const url = "https://api.x.com/graphql/" + relayQuery + "/TweetResultByRestId?" +
+                new URLSearchParams({variables: JSON.stringify(variables)});
             let headers = {
                 authorization:
                     "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA",
@@ -757,7 +813,8 @@ const TMD = (function () {
             if (!cookies.ct0) delete headers["x-csrf-token"];
             if (!cookies.lang) delete headers["x-twitter-client-language"];
             if (cookies.gt && !cookies.ct0) headers["x-guest-token"] = cookies.gt;
-            let response = await fetch(url, { headers: headers });
+            if (cookies.ct0) headers["x-twitter-auth-type"] = "OAuth2Session";
+            let response = await fetch(url, {headers, credentials: "include"});
             if (response.status === 429 && retry < 1) {
                 let retryAfter = Number(response.headers.get("retry-after"));
                 let reset = Number(response.headers.get("x-rate-limit-reset"));
@@ -769,9 +826,11 @@ const TMD = (function () {
                 return this.fetchJson(status_id, retry + 1);
             }
             if (!response.ok) throw Object.assign(new Error(`Twitter API HTTP ${response.status}`), {status: response.status});
-            let tweet_detail = await response.json();
-            let tweet_result = tweet_detail.data.tweetResult.result;
-            return tweet_result.tweet || tweet_result;
+            const {data} = await response.json();
+            const result = data?.tweet_result_by_rest_id?.result || data?.tweetResult?.result;
+            const tweet = result?.tweet || result;
+            if ((tweet?.rest_id || tweet?.legacy?.id_str) !== status_id) throw new Error("Tweet unavailable");
+            return tweet;
         },
         getCookie: function (name) {
             let cookies = {};
