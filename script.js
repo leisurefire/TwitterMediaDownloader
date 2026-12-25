@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name               Twitter/X Media Downloader
 // @name:zh            Twitter 媒体下载
-// @description        Download videos/pictures with one click | Automatically package them into a ZIP file for batch download
-// @description:zh     一键下载视频/图片,支持批量下载时自动打包为一个ZIP文件下载.支持新版API接口
+// @description        Download original images and MP4 videos from posts or scan a profile's Media tab for missing downloads.
+// @description:zh     一键下载帖子原图和视频，支持在媒体页批量下载未保存的帖子。
 
 // @author             goemon2017,天音,Tiande,人民的勤务员,leisurefire
 // @namespace          https://github.com/leisurefire/TwitterMediaDownloader
@@ -24,7 +24,7 @@
 // @noframes
 // @match              https://x.com/*
 // @match              https://twitter.com/*
-// @version            2026.11.30.001
+// @version            2026.12.25.001
 // @downloadURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // @updateURL https://raw.githubusercontent.com/leisurefire/TwitterMediaDownloader/refs/heads/main/script.js
 // ==/UserScript==
@@ -36,7 +36,15 @@ const filename =
     "twitter_{user-name}(@{user-id})_{date-time}_{status-id}_{file-type}";
 const TMD = (function () {
     let lang, history, show_sensitive;
-    const cardSelector = 'article, li[role="listitem"], [data-testid="mediaGridItem"]';
+    const quoteSelector = '[data-slot="embedded-tweet-frame"]';
+    const cardSelector = 'article, [data-testid="tweet"], ' + quoteSelector;
+    const statusSelector = 'a[href*="/status/"], [data-href*="/status/"]';
+    const mediaSelector = 'video, img[src*="pbs.twimg.com/media/"], img[src*="thumb/"], img[srcset*="pbs.twimg.com/media/"]';
+    const gridSelector = 'li[role="listitem"], [data-testid="mediaGridItem"]';
+    const onMediaPage = () => /^\/[^/]+\/media\/?$/.test(location.pathname);
+    const route = () => location.pathname + location.search;
+    const column = () => document.querySelector('[data-testid="primaryColumn"]') ||
+        document.querySelector('main, [role="main"]');
     const cache = new Map();
     const previews = new Map();
     let refreshGrid, relayQuery = "Rmw8uYjnKGzhFtcqQVlvRQ";
@@ -182,21 +190,19 @@ const TMD = (function () {
             new MutationObserver(syncTheme).observe(document.body, {
                 attributes: true, attributeFilter: ["style", "class"]
             });
-            document.head.insertAdjacentHTML(
-                "beforeend",
-                "<style>" + this.css + (show_sensitive ? this.css_ss : "") + "</style>"
-            );
+            const style = document.createElement("style");
+            style.textContent = this.css + (show_sensitive ? this.css_ss : "");
+            document.head.append(style);
             const pending = new Set();
-            let frame;
-            const observer = new MutationObserver((records) => {
-                for (const record of records) {
-                    if (record.target.closest?.(".tmd-down, .tmd-download-all-container")) continue;
-                    const owner = record.target.closest?.(cardSelector);
-                    if (owner) pending.add(owner);
-                    record.addedNodes.forEach(node => pending.add(node));
-                }
-                if (!frame && pending.size) frame = requestAnimationFrame(() => {
+            let frame, path = route();
+            const schedule = () => {
+                if (frame) return;
+                frame = requestAnimationFrame(() => {
                     frame = 0;
+                    if (path !== route()) {
+                        path = route();
+                        pending.add(document.body);
+                    }
                     this.addMediaPageButton();
                     const cards = new Set();
                     for (const node of pending) {
@@ -207,13 +213,32 @@ const TMD = (function () {
                             node.querySelectorAll(cardSelector).forEach(card => cards.add(card));
                     }
                     pending.clear();
-                    cards.forEach(card => this.detect(card));
+                    cards.forEach(card => this.addButtonTo(card));
+                    if (onMediaPage()) this.syncGrid();
+                    else document.querySelectorAll(".tmd-media").forEach(btn => btn.remove());
                 });
+            };
+            refreshGrid = () => { if (onMediaPage()) schedule(); };
+            window.addEventListener("popstate", schedule);
+            window.navigation?.addEventListener("currententrychange", schedule);
+            const observer = new MutationObserver((records) => {
+                for (const record of records) {
+                    if (record.target.closest?.(".tmd-down, .tmd-download-all-container, .tmd-notifier")) continue;
+                    const owner = record.target.closest?.(cardSelector);
+                    if (owner) pending.add(owner);
+                    record.addedNodes.forEach(node => {
+                        if (node.nodeType === 1 && !node.matches(".tmd-down, .tmd-download-all-container"))
+                            pending.add(node);
+                    });
+                    if (onMediaPage() && !owner && (record.type === "attributes" || record.removedNodes.length))
+                        schedule();
+                }
+                if (pending.size || path !== route()) schedule();
             });
             observer.observe(document.body, {childList: true, subtree: true, attributes: true,
-                attributeFilter: ["href", "data-engagement-action", "poster", "src", "role"]});
-            this.addMediaPageButton();
-            document.querySelectorAll(cardSelector).forEach(card => this.detect(card));
+                attributeFilter: ["href", "data-href", "data-engagement-action", "poster", "src", "srcset", "role", "data-testid"]});
+            pending.add(document.body);
+            schedule();
         },
         exportHistory: async function () {
             try {
@@ -257,38 +282,81 @@ const TMD = (function () {
                 .replace(/\s*https:\/\/t\.co\/\w+/g, "").replace(/\n/g, " ");
             return "[" + author + "](https://x.com/i/web/status/" + tweet_id + ")\n>  " + text + "\n";
         },
-        detect: function (node) {
-            if (node.matches("article")) this.addButtonTo(node);
-            else if (/^\/[^/]+\/media\/?$/.test(location.pathname) && !node.closest("article") && !node.querySelector(cardSelector)) {
-                const link = node.querySelector('a[href*="/status/"]');
-                this.bindButton(node, this.statusId(link), "tmd-media");
-            }
-        },
         statusId: function (link) {
-            if (!link || link.origin !== location.origin) return;
-            return link.pathname.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)(?:\/|$)/)?.[1];
+            const href = link?.getAttribute("href") || link?.getAttribute("data-href");
+            if (!href) return;
+            try {
+                const url = new URL(href, location.origin);
+                if (url.origin === location.origin)
+                    return url.pathname.match(/^\/(?:[^/]+|i\/web)\/status\/(\d+)(?:\/|$)/)?.[1];
+            } catch { /* Invalid link */ }
         },
         articleId: function (article) {
-            const links = [...article.querySelectorAll('a[href*="/status/"]')]
-                .filter(link => link.closest("article") === article && this.statusId(link));
+            const links = [...article.querySelectorAll(statusSelector)]
+                .filter(link => link.closest(cardSelector) === article && this.statusId(link));
             const permalink = links.find(link => link.querySelector("time")) ||
                 links.find(link => /\/status\/\d+\/?$/.test(link.pathname)) || links[0];
-            return this.statusId(permalink);
+            return this.statusId(article) || this.statusId(permalink);
+        },
+        gridItems: function (root) {
+            const tiles = new Map();
+            if (!root) return tiles;
+            for (const media of root.querySelectorAll(mediaSelector)) {
+                if (media.closest(cardSelector + ", aside, [role=dialog]")) continue;
+                const link = media.closest(statusSelector);
+                const card = media.closest(gridSelector);
+                let tile = media.parentElement;
+                let id = this.statusId(link);
+                // X renders both wrapping links and absolute links next to the thumbnail.
+                for (let n = tile; !link && !id && n && n !== root; n = n.parentElement) {
+                    const sibling = n.querySelector(':scope > a[href*="/status/"], :scope > [data-href*="/status/"]');
+                    if (sibling && n.querySelectorAll(mediaSelector).length > 1) break;
+                    id = this.statusId(sibling);
+                    if (id) tile = n;
+                    if (n === card || n.matches("li, section, ul") || n.children.length > 4) break;
+                }
+                if (!link && !id && card && card.querySelectorAll(statusSelector).length === 1)
+                    id = this.statusId(card.querySelector(statusSelector));
+                if (!link && !id) id = previews.get(previewKey(media.poster || media.src || media.currentSrc));
+                if (!id || tile === root) continue;
+                if (tile.matches("a") && tile.parentElement.matches("li")) tile = tile.parentElement;
+                tiles.set(tile, id);
+            }
+            // Older grids may expose only a link and a CSS background.
+            for (const card of root.querySelectorAll(gridSelector)) {
+                if (card.closest(cardSelector + ", aside, [role=dialog]") ||
+                    card.querySelector(cardSelector + ", " + gridSelector + ", " + mediaSelector)) continue;
+                const id = this.statusId(card.querySelector(statusSelector));
+                if (id) tiles.set(card, id);
+            }
+            for (const link of root.querySelectorAll('a[href*="/photo/"], a[href*="/video/"]')) {
+                if (link.closest(cardSelector + ", " + gridSelector + ", aside, [role=dialog]") ||
+                    link.querySelector(mediaSelector) || tiles.has(link.parentElement)) continue;
+                const id = this.statusId(link);
+                if (id) tiles.set(link, id);
+            }
+            return tiles;
+        },
+        syncGrid: function () {
+            const tiles = this.gridItems(column());
+            for (const btn of document.querySelectorAll(".tmd-media")) {
+                if (!tiles.has(btn.parentElement)) btn.remove();
+            }
+            for (const [tile, id] of tiles) this.bindButton(tile, id, "tmd-media");
         },
         addMediaPageButton: function () {
-            let match = location.pathname.match(/^\/([^/]+)\/media\/?$/);
             let existing = document.querySelector(".tmd-download-all-container");
-            if (!match) {
+            if (!onMediaPage()) {
                 if (existing) existing.remove();
                 return;
             }
             if (existing) {
-                if (existing.dataset.path === location.pathname) return;
+                if (existing.dataset.path === route()) return;
                 existing.remove();
             }
             const item = document.createElement("aside");
             item.className = "tmd-download-all-container";
-            item.dataset.path = location.pathname;
+            item.dataset.path = route();
             const progress = document.createElement("output");
             progress.setAttribute("aria-live", "polite");
             const btn = document.createElement("button");
@@ -307,7 +375,7 @@ const TMD = (function () {
                 controller = new AbortController();
                 btn.textContent = lang.stop;
                 const active = () => !controller.signal.aborted && item.isConnected &&
-                    item.dataset.path === location.pathname;
+                    item.dataset.path === route();
                 try {
                     await this.downloadAllMedia(active, progress);
                 } catch (error) {
@@ -321,12 +389,10 @@ const TMD = (function () {
             };
         },
         downloadAllMedia: async function (active, progress) {
-            const seen = new Set();
-            const path = location.pathname;
-            const root = () => document.querySelector('[data-testid="primaryColumn"]') ||
-                document.querySelector('main, [role="main"]');
-            const firstCard = root()?.querySelector(cardSelector);
-            let scroller = firstCard?.parentElement || root();
+            const seen = new Map();
+            const path = route();
+            const firstCard = column()?.querySelector(cardSelector + ", " + mediaSelector);
+            let scroller = firstCard?.parentElement || column();
             while (scroller && !(scroller.scrollHeight > scroller.clientHeight &&
                 /auto|scroll/.test(getComputedStyle(scroller).overflowY))) {
                 scroller = scroller.parentElement;
@@ -339,13 +405,16 @@ const TMD = (function () {
                 scroller.scrollTop = 0;
                 await this.sleep(600);
                 while (active() && quiet < 8) {
-                    const column = root();
+                    const root = column();
                     const before = seen.size;
-                    if (column) this.getMediaStatusIds(column).forEach(id => seen.add(id));
+                    if (root) {
+                        for (const id of this.getMediaStatusIds(root))
+                            seen.set(id, cache.get(id) || seen.get(id));
+                    }
                     progress.textContent = lang.collecting + " · " + seen.size;
                     const bottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
-                    const loading = !column || column.querySelector('[role="progressbar"], [aria-busy="true"]');
-                    if (column?.querySelector('[data-testid="retry"]')) throw new Error(lang.stalled);
+                    const loading = !root || root.querySelector('[role="progressbar"], [aria-busy="true"]');
+                    if (root?.querySelector('[data-testid="retry"]')) throw new Error(lang.stalled);
                     busy = bottom && loading && seen.size === before ? busy + 1 : 0;
                     if (busy >= 40) throw new Error(lang.stalled);
                     quiet = bottom && !loading && seen.size === before ? quiet + 1 : 0;
@@ -353,11 +422,11 @@ const TMD = (function () {
                     await this.sleep(bottom ? 750 : 350);
                 }
             } finally {
-                if (location.pathname === path) scroller.scrollTop = start;
+                if (route() === path) scroller.scrollTop = start;
             }
             if (!active()) return;
             const saved = new Set(GM_getValue("download_history", history));
-            const pending = [...seen].filter(id => !saved.has(id));
+            const pending = [...seen.keys()].filter(id => !saved.has(id));
             if (!pending.length) {
                 progress.textContent = seen.size ? lang.nothing : lang.no_media;
                 return;
@@ -373,7 +442,7 @@ const TMD = (function () {
                 progress.textContent = lang.download + " · " + (i + 1) + "/" + pending.length;
                 try {
                     if (saved.has(id) || history.includes(id)) continue;
-                    const tasks = await this.createDownloadTasks(id);
+                    const tasks = await this.createDownloadTasks(id, undefined, cache.get(id) || seen.get(id));
                     if (!active()) break;
                     if (!tasks.length) { failures++; continue; }
                     const owner = tasks[0].statusId;
@@ -392,14 +461,12 @@ const TMD = (function () {
             if (failures) progress.textContent += " · " + lang.failures + " " + failures;
         },
         getMediaStatusIds: function (root) {
-            const ids = new Set();
-            root.querySelectorAll(cardSelector + ', a[href*="/photo/"], a[href*="/video/"]').forEach((item) => {
-                let id;
-                if (item.matches("article")) id = this.articleId(item);
-                else if (!item.closest("article")) id = this.statusId(
-                    item.matches("a") ? item : item.querySelector('a[href*="/status/"]'));
+            const ids = new Set(this.gridItems(root).values());
+            for (const item of root.querySelectorAll(cardSelector)) {
+                if (item.closest(quoteSelector + ", aside, [role=dialog]") || !item.querySelector(mediaSelector)) continue;
+                const id = this.articleId(item);
                 if (id) ids.add(id);
-            });
+            }
             return [...ids];
         },
         createDownloadTasks: async function (status_id, index, post = cache.get(status_id)) {
@@ -452,20 +519,31 @@ const TMD = (function () {
         },
         sleep: function (ms) { return new Promise((resolve) => setTimeout(resolve, ms)); },
         addButtonTo: function (article) {
+            const quote = article.closest(quoteSelector);
+            if (quote) {
+                const id = this.statusId(quote) || this.statusId(quote.querySelector(statusSelector));
+                this.bindButton(quote, quote.querySelector(mediaSelector) ? id : null, "tmd-quote");
+                return;
+            }
             const own = selector => [...article.querySelectorAll(selector)].filter(
-                node => node.closest("article") === article);
+                node => node.closest(cardSelector) === article);
             const id = this.articleId(article);
-            const media = own('video, img[src*="pbs.twimg.com/media/"], a[href*="/photo/"], [data-testid="tweetPhoto"], [data-testid="playButton"], a[href="/settings/content_you_see"], .media-image-container, .media-preview-container');
-            const action = own('[data-engagement-action="reply"], [data-engagement-action="share"]')[0];
+            const media = own(mediaSelector + ', a[href*="/photo/"], a[href*="/video/"], [data-testid="tweetPhoto"], [data-testid="playButton"], a[href="/settings/content_you_see"], .media-image-container, .media-preview-container');
+            const action = own('[data-engagement-action="share"]')[0] || own('[data-engagement-action="reply"]')[0];
             const group = action?.closest('[role="group"]') || action?.parentElement ||
                 own('[role="group"], ul.tweet-actions, ul.tweet-detail-actions').pop();
+            for (const btn of own(".tmd-post")) if (btn.parentElement !== group) btn.remove();
             if (group) this.bindButton(group, media.length ? id : null, "tmd-post");
-            const photos = own('a[href*="/photo/"]');
+            this.bindButton(article, !group && media.length ? id : null, "tmd-overlay");
+            const photos = own('a[href*="/photo/"], a[href*="/video/"]').filter(link => this.statusId(link) === id);
+            const targets = new Map();
             for (const photo of photos) {
-                const index = photo.pathname.match(/\/photo\/(\d+)\/?$/)?.[1];
-                const owner = photo.parentElement.querySelectorAll('a[href*="/photo/"]').length === 1 ? photo.parentElement : photo;
-                this.bindButton(owner, photos.length > 1 && index ? this.statusId(photo) : null, "tmd-img", index);
+                const index = photo.pathname.match(/\/(?:photo|video)\/(\d+)\/?$/)?.[1];
+                const owner = photo.parentElement.querySelectorAll('a[href*="/photo/"], a[href*="/video/"]').length === 1 ? photo.parentElement : photo;
+                if (index && photos.length > 1) targets.set(owner, index);
             }
+            for (const btn of own(".tmd-img")) if (!targets.has(btn.parentElement)) btn.remove();
+            for (const [target, index] of targets) this.bindButton(target, id, "tmd-img", index);
             if (show_sensitive) own('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span')[0]?.click();
         },
         bindButton: function (container, id, kind, index) {
@@ -477,17 +555,21 @@ const TMD = (function () {
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "tmd-down " + kind;
+            const label = index ? lang.download : lang.downloadPost;
+            btn.setAttribute("aria-label", label);
             btn.dataset.statusId = id;
             btn.dataset.index = index || "";
             btn.innerHTML = '<div><div><svg viewBox="0 0 24 24" width="18" height="18">' +
                 this.svg + "</svg></div></div>";
             const saved = history.includes(id);
-            this.status(btn, saved ? "completed" : "download", saved ? lang.completed : lang.download);
+            this.status(btn, saved ? "completed" : "download", saved ? lang.completed : label);
             btn.onclick = event => {
                 event.preventDefault();
                 event.stopPropagation();
                 this.click(btn, id, history.includes(id), index);
             };
+            if (kind !== "tmd-post" && getComputedStyle(container).position === "static")
+                container.classList.add("tmd-relative");
             container.append(btn);
         },
         click: async function (btn, status_id, is_exist, index) {
@@ -527,6 +609,8 @@ const TMD = (function () {
                                 if (taskList.length && save_history && !history.includes(ownerId)) {
                                     history.push(ownerId);
                                     this.storage(ownerId);
+                                    for (const other of document.querySelectorAll('.tmd-down[data-status-id="' + ownerId + '"]'))
+                                        this.status(other, "completed", lang.completed);
                                 }
                             }
                             resolve({ completed: completedCount, failed: failedCount });
@@ -895,6 +979,7 @@ const TMD = (function () {
         language: {
             en: {
                 download: "Download",
+                downloadPost: "Download all media in this post",
                 batch: "Download missing media",
                 stop: "Stop",
                 stopped: "Stopped",
@@ -919,6 +1004,7 @@ const TMD = (function () {
             },
             ja: {
                 download: "ダウンロード",
+                downloadPost: "この投稿のメディアをすべてダウンロード",
                 batch: "未保存メディアを保存",
                 stop: "停止",
                 stopped: "停止しました",
@@ -943,6 +1029,7 @@ const TMD = (function () {
             },
             zh: {
                 download: "下载",
+                downloadPost: "下载这条帖子的全部媒体",
                 batch: "下载全部未下载媒体",
                 stop: "停止",
                 stopped: "已停止",
@@ -967,6 +1054,7 @@ const TMD = (function () {
             },
             "zh-Hant": {
                 download: "下載",
+                downloadPost: "下載這則貼文的全部媒體",
                 batch: "下載全部未下載媒體",
                 stop: "停止",
                 stopped: "已停止",
@@ -1057,39 +1145,18 @@ button.tmd-post:hover {background:#1d9bf01c;}
   }
 }
 
-/* 媒体页按钮 - 与信息流一致的配色 + hover 时毛玻璃 */
-.tmd-down.tmd-media {position: absolute; right: 0;}
-.tmd-down.tmd-media > div {
-  display: flex;
-  border-radius: 99px;
-  margin: 2px;
-  transition: all 0.2s ease;
-}
-/* 默认状态 - 灰色图标（与信息流一致） */
-.tmd-down.tmd-media > div > div {
-  display: flex; 
-  margin: 6px; 
-  color: rgb(83, 100, 113);
-}
-/* Hover 状态 - Twitter 蓝色 + 毛玻璃背景 */
-.tmd-down.tmd-media:hover > div {
-  background-color: rgba(29, 155, 240, 0.85);
-  backdrop-filter: blur(12px) saturate(180%);
-  -webkit-backdrop-filter: blur(12px) saturate(180%);
-  box-shadow: 0 2px 8px rgba(29, 155, 240, 0.3);
-}
-.tmd-down.tmd-media:hover > div > div {color: rgb(255, 255, 255);}
 
-/* 深色模式 - 浅灰色图标（与信息流一致） */
-@media (prefers-color-scheme: dark) {
-  .tmd-down.tmd-media > div > div {color: rgb(113, 118, 123);}
-  .tmd-down.tmd-media:hover > div {
-    background-color: rgba(29, 155, 240, 0.85);
-    backdrop-filter: blur(12px) saturate(180%);
-    -webkit-backdrop-filter: blur(12px) saturate(180%);
-    box-shadow: 0 2px 8px rgba(29, 155, 240, 0.3);
-  }
-  .tmd-down.tmd-media:hover > div > div {color: rgb(255, 255, 255);}
+.tmd-relative:has(> .tmd-down) {position:relative;}
+button.tmd-down:not(.tmd-post) {
+  position:absolute; top:6px; right:6px; z-index:20; margin:0; pointer-events:auto;
+  display:grid; place-items:center; width:32px; height:32px; border-radius:50%;
+  background:rgba(15,20,25,.76); color:white; box-shadow:0 1px 4px #0003;
+}
+button.tmd-down:not(.tmd-post) svg {display:block; color:white;}
+button.tmd-down:not(.tmd-post):hover {background:#1679b8;}
+button.tmd-down:not(.tmd-post).completed {background:#007956;}
+@media (hover:hover) {
+  :not(:hover) > button.tmd-img.download:not(:focus-visible) {opacity:0;}
 }
 
 /* 图标状态 */
@@ -1255,30 +1322,6 @@ button.tmd-post:hover {background:#1d9bf01c;}
   }
 }
 
-/* 图片按钮样式 */
-.tmd-down.tmd-img {position: absolute; right: 0; bottom: 0; display: none !important;}
-.tmd-down.tmd-img > div {
-  display: flex;
-  border-radius: 99px;
-  margin: 2px;
-  background-color: rgba(255, 255, 255, 0.7);
-  backdrop-filter: blur(8px);
-  transition: all 0.2s;
-}
-.tmd-down.tmd-img > div > div {display: flex; margin: 6px; color: rgb(15, 20, 25) !important;}
-.tmd-down.tmd-img:not(:hover) > div > div {filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.5));}
-.tmd-down.tmd-img:hover > div {background-color: rgba(255, 255, 255, 0.9);}
-.tmd-down.tmd-img:hover > div > div {color: rgb(15, 20, 25) !important;}
-
-@media (prefers-color-scheme: dark) {
-  .tmd-down.tmd-img > div {background-color: rgba(0, 0, 0, 0.7);}
-  .tmd-down.tmd-img > div > div {color: rgb(239, 243, 244) !important;}
-  .tmd-down.tmd-img:not(:hover) > div > div {filter: drop-shadow(0 0 1px rgba(255, 255, 255, 0.5));}
-  .tmd-down.tmd-img:hover > div {background-color: rgba(0, 0, 0, 0.9);}
-  .tmd-down.tmd-img:hover > div > div {color: rgb(239, 243, 244) !important;}
-}
-
-:hover > .tmd-down.tmd-img, .tmd-img.loading, .tmd-img.completed, .tmd-img.failed {display: block !important;}
 .tweet-detail-action-item {width: 20% !important;}
 .tmd-settings textarea {background:var(--tmd-surface);color:var(--tmd-text);border:1px solid var(--tmd-line);border-radius:8px;}
 .tmd-settings .tmd-tag {color:var(--tmd-text);border-color:var(--tmd-line);}
